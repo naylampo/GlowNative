@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  Swift &nbsp;·&nbsp; Apple Silicon (ARM64) &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Version 0.4.0
+  Swift &nbsp;·&nbsp; Apple Silicon (ARM64) &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Version 0.5.0
 </p>
 
 [Features](#features) · [Installation](#installation) · [First run](#first-run) · [Effects](#lighting-effects) · [Troubleshooting](#troubleshooting) · [Developer guide](#developer-guide)
@@ -24,7 +24,7 @@ GlowNative is an unofficial, independent alternative to the original SyncLight /
 | Vivid colour | Adjustable vibrancy, 12 saturated colour presets, and a custom colour picker. |
 | Lighting effects | Seven software-generated colour effects plus the controller's hardware and microphone patterns. |
 | Automatic layout | Reads USB device information and chooses a known layout. |
-| USB recovery | Retries interrupted writes and resumes active screen sync or software effects after compatible reconnection. |
+| USB recovery | Restores the current light, in any mode, after sleep, screen lock or a USB interruption. |
 | Privacy | Screen processing stays on-device; no cloud service or telemetry. |
 
 ## Features
@@ -135,7 +135,8 @@ If left and right colours are swapped, change **Cable enters** and click **Test 
 | Screen recording permission missing | Enable GlowNative under Privacy & Security, then quit and reopen the app. |
 | Incorrect screen-edge colours | Verify the selected kit size and cable direction using Test layout. |
 | Colours look washed out | Increase Vibrancy and choose a saturated preset. |
-| USB randomly disconnects | Active screen sync and vivid effects automatically retry compatible USB connections. Pause or Disconnect to cancel. |
+| USB randomly disconnects | Every mode retries compatible USB connections automatically and restores the light. Click Disconnect to cancel. |
+| Light is off after waking the Mac | Keep GlowNative open; it restores the light a few seconds after waking or unlocking. |
 | Build error | Run `bash build.sh` again and share the first compiler error along with your Swift version. |
 
 See the [full user guide](docs/USER_GUIDE.md) for controller compatibility, manual configuration, recovery behavior, debug logs and additional help.

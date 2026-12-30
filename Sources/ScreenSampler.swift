@@ -2,7 +2,38 @@ import Foundation
 import CoreGraphics
 import ScreenCaptureKit
 
+private final class ResumeOnce<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    init(_ continuation: CheckedContinuation<T, Error>) { self.continuation = continuation }
+    func finish(_ result: Result<T, Error>) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(with: result)
+    }
+}
+
+/// Returns when the operation finishes or the time is up, whichever is first.
+/// ScreenCaptureKit calls may never return if the display sleeps during one, so
+/// this deliberately does not wait for a stuck operation the way a task group would.
+func withTimeout<T>(seconds: Double, _ operation: @escaping () async throws -> T) async throws -> T {
+    return try await withCheckedThrowingContinuation { continuation in
+        let once = ResumeOnce(continuation)
+        let work = Task {
+            do { once.finish(.success(try await operation())) }
+            catch { once.finish(.failure(error)) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+            work.cancel()
+            once.finish(.failure(GlowError.captureTimeout))
+        }
+    }
+}
+
 struct ScreenSampler {
+    let displayID: CGDirectDisplayID
     let filter: SCContentFilter
     let configuration: SCStreamConfiguration
 
@@ -14,7 +45,12 @@ struct ScreenSampler {
         configuration.width = 320
         configuration.height = max(90, Int(320 * Double(display.height) / Double(max(1, display.width))))
         configuration.showsCursor = false
-        return ScreenSampler(filter: filter, configuration: configuration)
+        return ScreenSampler(displayID: display.displayID, filter: filter, configuration: configuration)
+    }
+
+    static func isPermissionError(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userDeclined.rawValue
     }
 
     func colors(layout: LEDLayout) async throws -> [RGB] {

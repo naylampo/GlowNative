@@ -4,7 +4,7 @@ import IOKit.hid
 import CoreFoundation
 
 enum GlowError: LocalizedError {
-    case missingDevice, multipleDevices, notConnected, hid(String, IOReturn), noDisplay, setup
+    case missingDevice, multipleDevices, notConnected, hid(String, IOReturn), noDisplay, setup, captureTimeout
     case deviceInfoUnavailable, differentDevice, unverifiedDevice
     var isUSBError: Bool {
         switch self {
@@ -22,6 +22,7 @@ enum GlowError: LocalizedError {
         case .differentDevice: return "The controller or LED count changed. Reconnect manually to confirm its layout."
         case .unverifiedDevice: return "The previous strip could not be identified. Reconnect manually before sending more commands."
         case .noDisplay: return "The main display could not be captured."
+        case .captureTimeout: return "Screen capture did not respond."
         case .setup: return "Enter the exact LED counts and confirm the layout before starting screen sync."
         }
     }

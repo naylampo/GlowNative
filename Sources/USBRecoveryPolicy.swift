@@ -1,6 +1,11 @@
 import Foundation
 
 enum USBRecoveryPolicy {
+    /// How often a static mode checks that the strip still accepts writes.
+    static let keepAliveInterval: UInt64 = 3_000_000_000
+    /// Mismatched device reports tolerated before treating the strip as a different one.
+    static let maxMismatches = 3
+
     // A report may have reached the device even when IOKit returns an error.
     // Never repeat a continuation report from the middle of an LED frame.
     static func retryDelay(attempt: Int, failedReportIndex: Int) -> TimeInterval? {

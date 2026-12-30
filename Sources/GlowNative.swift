@@ -2,6 +2,21 @@ import SwiftUI
 import AppKit
 import CoreGraphics
 
+/// What the strip should be showing. It is kept until the user changes it or
+/// disconnects, so it can be sent again whenever the controller loses power.
+enum LightMode {
+    case solid(RGB, brightness: Double)
+    case hardware(index: Int, music: Bool, brightness: Double, speed: Double)
+    case frame([RGB], brightness: Double)
+    case software(SoftwareEffect)
+    case screenSync
+
+    var frameCount: Int? {
+        if case .frame(let colors, _) = self { return colors.count }
+        return nil
+    }
+}
+
 @MainActor
 final class GlowModel: ObservableObject {
     @Published var connected = false
@@ -28,6 +43,77 @@ final class GlowModel: ObservableObject {
     @Published var currentMode = "Idle"
     private let transport = HIDTransport()
     private var syncTask: Task<Void, Never>?
+    private var wakeTask: Task<Void, Never>?
+    private var desired: LightMode?
+    private var lastShown: LightMode?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var activity: NSObjectProtocol?
+
+    init() {
+        // Keep recovery timers running while the window is hidden. The Mac can still sleep.
+        activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                         reason: "Keeping the USB light connected")
+        let workspace = NSWorkspace.shared.notificationCenter
+        observe(workspace, NSWorkspace.willSleepNotification) { $0.prepareForSleep() }
+        observe(workspace, NSWorkspace.didWakeNotification) { $0.scheduleRestore("Mac woke") }
+        observe(workspace, NSWorkspace.screensDidWakeNotification) { $0.scheduleRestore("display woke") }
+        observe(workspace, NSWorkspace.sessionDidBecomeActiveNotification) { $0.scheduleRestore("session active") }
+        observe(DistributedNotificationCenter.default(), Notification.Name("com.apple.screenIsUnlocked")) {
+            $0.scheduleRestore("screen unlocked")
+        }
+    }
+
+    deinit {
+        for (center, token) in observers { center.removeObserver(token) }
+        if let activity { ProcessInfo.processInfo.endActivity(activity) }
+    }
+
+    private func observe(_ center: NotificationCenter, _ name: Notification.Name,
+                         _ action: @escaping @MainActor (GlowModel) -> Void) {
+        let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self { action(self) }
+            }
+        }
+        observers.append((center, token))
+    }
+
+    /// Stop writing before sleep so brief maintenance wakes don't light the strip.
+    private func prepareForSleep() {
+        wakeTask?.cancel()
+        syncTask?.cancel()
+    }
+
+    /// Waking posts several notifications; act once, after USB has settled.
+    private func scheduleRestore(_ reason: String) {
+        guard desired != nil else { return }
+        wakeTask?.cancel()
+        wakeTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: 1_500_000_000)
+                while busy { try await Task.sleep(nanoseconds: 200_000_000) }
+            } catch { return }
+            guard desired != nil else { return }
+            NSLog("[GlowNative USB] Restoring light: \(reason)")
+            run {
+                await self.stopAndWait()
+                // The old handle may accept writes yet no longer reach the
+                // strip. Dropping it makes the mode reopen and verify USB.
+                await self.transport.disconnect()
+                self.connected = false
+                self.resumeDesired()
+            }
+        }
+    }
+
+    private func resumeDesired() {
+        switch desired {
+        case nil: break
+        case .software(let effect): runSoftwareEffect(effect)
+        case .screenSync: runScreenSync()
+        case .some(let mode): hold(mode)
+        }
+    }
 
     var layoutFits: Bool {
         guard layout.valid else { return false }
@@ -112,12 +198,14 @@ final class GlowModel: ObservableObject {
         run {
             await self.stopAndWait()
             await self.detectLayout()
+            if self.deviceInfo != nil { self.resumeDesired() }
         }
     }
 
-    private func reconnectUSB(expected: DeviceInfo?, frameCount: Int?, maxAttempts: Int?) async throws {
+    private func reconnectUSB(expected: DeviceInfo?, frameCount: Int?) async throws {
         connected = false
-        guard let expected else {
+        // Whole-strip commands are safe on any strip; per-LED frames are not.
+        if expected == nil && frameCount != nil {
             await transport.disconnect()
             throw GlowError.unverifiedDevice
         }
@@ -125,8 +213,8 @@ final class GlowModel: ObservableObject {
         reconnecting = true
         defer { reconnecting = false }
         var attempt = 0
-        var lastError: Error = GlowError.notConnected
-        while maxAttempts == nil || attempt < (maxAttempts ?? 0) {
+        var mismatches = 0
+        while true {
             try Task.checkCancellation()
             status = "USB connection interrupted. Reconnecting (attempt \(attempt + 1))…"
             let delay = USBRecoveryPolicy.reconnectDelay(attempt: attempt)
@@ -134,42 +222,122 @@ final class GlowModel: ObservableObject {
             do {
                 try await transport.connect()
                 try Task.checkCancellation()
-                guard let actual = try await transport.readDeviceInfo() else {
-                    throw GlowError.deviceInfoUnavailable
+                if let expected {
+                    guard let actual = try await transport.readDeviceInfo() else {
+                        throw GlowError.deviceInfoUnavailable
+                    }
+                    try Task.checkCancellation()
+                    guard USBRecoveryPolicy.compatible(expected, actual, frameCount: frameCount) else {
+                        throw GlowError.differentDevice
+                    }
+                    deviceInfo = actual
                 }
-                try Task.checkCancellation()
-                guard USBRecoveryPolicy.compatible(expected, actual, frameCount: frameCount) else {
-                    throw GlowError.differentDevice
-                }
-                deviceInfo = actual
                 connected = true
                 status = "USB connection restored."
-                NSLog("[GlowNative USB] Reconnected and verified controller after \(attempt + 1) attempts")
+                NSLog("[GlowNative USB] Reconnected controller after \(attempt + 1) attempts")
                 return
             } catch {
                 await transport.disconnect()
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                if let glowError = error as? GlowError, case .differentDevice = glowError { throw error }
-                lastError = error
+                if let glowError = error as? GlowError, case .differentDevice = glowError {
+                    // A controller that is still booting can report incomplete info.
+                    mismatches += 1
+                    if mismatches >= USBRecoveryPolicy.maxMismatches { throw error }
+                }
                 NSLog("[GlowNative USB] Reconnect attempt \(attempt + 1) failed: \(error.localizedDescription)")
                 attempt += 1
             }
         }
-        throw lastError
     }
 
-    // Static commands are retried on the existing handle first. If that
-    // fails, reopen the same controller up to three times and replay the
-    // whole operation; don't replay only the middle of a frame.
-    private func withUSBRecovery(frameCount: Int? = nil, _ action: @MainActor () async throws -> Void) async throws {
-        do {
-            try await action()
-        } catch {
-            guard let usbError = error as? GlowError, usbError.isUSBError else { throw error }
-            try await reconnectUSB(expected: deviceInfo, frameCount: frameCount, maxAttempts: 3)
-            try Task.checkCancellation()
-            try await action()
+    private func send(_ mode: LightMode) async throws {
+        func pause() async throws { try await Task.sleep(nanoseconds: 30_000_000) }
+        switch mode {
+        case .solid(let rgb, let brightness):
+            try await transport.brightness(brightness)
+            try await pause()
+            try await transport.solid(rgb)
+        case .hardware(let index, let music, let brightness, let speed):
+            try await transport.effect(index, music: music)
+            try await pause()
+            try await transport.brightness(brightness)
+            try await pause()
+            try await transport.speed(speed, music: music)
+        case .frame(let colors, let brightness):
+            try await transport.brightness(brightness)
+            try await pause()
+            try await transport.frame(colors)
+        case .software, .screenSync:
+            break // These modes stream their own colours.
         }
+    }
+
+    /// Repeats a harmless part of the mode so a lost connection is noticed.
+    private func keepAlive(_ mode: LightMode) async throws {
+        switch mode {
+        case .solid(let rgb, _): try await transport.solid(rgb)
+        case .hardware(_, _, let brightness, _): try await transport.brightness(brightness)
+        case .frame(let colors, _): try await transport.frame(colors)
+        case .software, .screenSync: break
+        }
+    }
+
+    /// Sends a static mode, then watches the connection and sends the mode
+    /// again after any interruption, until another mode or Disconnect.
+    private func hold(_ mode: LightMode, alreadyShown: Bool = false, sentStatus: String? = nil) {
+        let expected = deviceInfo
+        let name = currentMode
+        syncTask = Task {
+            var needsSend = !alreadyShown
+            var recovered = false
+            while !Task.isCancelled {
+                do {
+                    if needsSend {
+                        try await self.send(mode)
+                        needsSend = false
+                        self.currentMode = name
+                        if recovered { self.status = "USB reconnected. Light restored." }
+                        else if let sentStatus { self.status = sentStatus }
+                    }
+                    try await Task.sleep(nanoseconds: USBRecoveryPolicy.keepAliveInterval)
+                    try await self.keepAlive(mode)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if Task.isCancelled { break }
+                    self.currentMode = "Reconnecting"
+                    NSLog("[GlowNative USB] Light interrupted: \(error.localizedDescription)")
+                    do {
+                        try await self.reconnectUSB(expected: expected, frameCount: mode.frameCount)
+                        needsSend = true
+                        recovered = true
+                    } catch is CancellationError {
+                        break
+                    } catch {
+                        self.status = error.localizedDescription
+                        break
+                    }
+                }
+            }
+            // Keep the name so the mode is labelled correctly when resumed.
+            self.currentMode = name
+        }
+    }
+
+    private func show(_ mode: LightMode, name: String, status: String) {
+        run {
+            await self.stopAndWait()
+            self.desired = mode
+            self.lastShown = mode
+            self.currentMode = name
+            self.hold(mode, sentStatus: status)
+        }
+    }
+
+    /// Pausing leaves the last colours on the strip, so keep those alive too.
+    private func holdLastShown() {
+        desired = lastShown
+        if let lastShown { hold(lastShown, alreadyShown: connected) }
     }
 
     private func run(_ action: @escaping @MainActor () async throws -> Void) {
@@ -196,6 +364,8 @@ final class GlowModel: ObservableObject {
 
     func connect() {
         run {
+            self.desired = nil
+            self.lastShown = nil
             await self.stopAndWait()
             self.connected = false
             self.confirmed = false
@@ -207,7 +377,10 @@ final class GlowModel: ObservableObject {
         }
     }
     func disconnect() {
+        wakeTask?.cancel()
         run {
+            self.desired = nil
+            self.lastShown = nil
             await self.stopAndWait()
             await self.transport.disconnect()
             self.connected = false
@@ -225,119 +398,98 @@ final class GlowModel: ObservableObject {
     }
 
     func applySolid() {
-        run {
-            await self.stopAndWait()
-            let rgb = self.selectedRGB.vivid(self.vibrancy)
-            try await self.withUSBRecovery {
-                try await self.transport.brightness(self.brightness)
-                try await Task.sleep(nanoseconds: 30_000_000)
-                try await self.transport.solid(rgb)
-            }
-            self.currentMode = "Solid colour"
-            self.status = "Solid colour sent."
-        }
+        show(.solid(selectedRGB.vivid(vibrancy), brightness: brightness),
+             name: "Solid colour", status: "Solid colour sent.")
     }
     func applyEffect() {
         if effectSource == .vivid {
             startSoftwareEffect()
             return
         }
-        run {
-            await self.stopAndWait()
-            try await self.withUSBRecovery {
-                try await self.transport.effect(self.effect, music: self.music)
-                try await Task.sleep(nanoseconds: 30_000_000)
-                try await self.transport.brightness(self.brightness)
-                try await Task.sleep(nanoseconds: 30_000_000)
-                try await self.transport.speed(self.speed, music: self.music)
-            }
-            self.currentMode = self.music ? "Music" : "Animation"
-            self.status = "Built-in effect sent. Firmware controls its colours."
-        }
+        show(.hardware(index: effect, music: music, brightness: brightness, speed: speed),
+             name: music ? "Music" : "Animation", status: "Built-in effect sent. Firmware controls its colours.")
     }
     func startSoftwareEffect() {
         run {
             await self.stopAndWait()
-            let selected = self.softwareEffect
-            let expected = self.deviceInfo
-            self.effectRunning = true
-            self.currentMode = selected.rawValue
-            self.status = "Running \(selected.rawValue). USB recovery enabled."
-            self.syncTask = Task {
-                let started = ProcessInfo.processInfo.systemUptime
-                var previous: RGB?
-                var lastSent = 0.0
-                var lastBrightness: Double?
-                while !Task.isCancelled {
+            self.desired = .software(self.softwareEffect)
+            self.runSoftwareEffect(self.softwareEffect)
+        }
+    }
+    private func runSoftwareEffect(_ selected: SoftwareEffect) {
+        let expected = self.deviceInfo
+        self.effectRunning = true
+        self.currentMode = selected.rawValue
+        self.status = "Running \(selected.rawValue). USB recovery enabled."
+        self.syncTask = Task {
+            let started = ProcessInfo.processInfo.systemUptime
+            var previous: RGB?
+            var lastSent = 0.0
+            var lastBrightness: Double?
+            while !Task.isCancelled {
+                do {
+                    if lastBrightness != self.brightness {
+                        try await self.transport.brightness(self.brightness)
+                        lastBrightness = self.brightness
+                        try await Task.sleep(nanoseconds: 30_000_000)
+                    }
+                    try Task.checkCancellation()
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let rgb = selected.color(elapsed: now - started, speed: self.speed,
+                                             base: self.selectedRGB, vividness: self.vibrancy)
+                    if rgb != previous || now - lastSent >= 2 {
+                        try await self.transport.solid(rgb)
+                        self.lastShown = .solid(rgb, brightness: self.brightness)
+                        previous = rgb
+                        lastSent = ProcessInfo.processInfo.systemUptime
+                    }
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    guard let usbError = error as? GlowError, usbError.isUSBError else {
+                        self.status = "Effect stopped: \(error.localizedDescription)"
+                        break
+                    }
+                    self.connected = false
+                    if Task.isCancelled { break }
+                    self.currentMode = "Reconnecting"
                     do {
-                        if lastBrightness != self.brightness {
-                            try await self.transport.brightness(self.brightness)
-                            lastBrightness = self.brightness
-                            try await Task.sleep(nanoseconds: 30_000_000)
-                        }
+                        try await self.reconnectUSB(expected: expected, frameCount: nil)
                         try Task.checkCancellation()
-                        let now = ProcessInfo.processInfo.systemUptime
-                        let rgb = selected.color(elapsed: now - started, speed: self.speed,
-                                                 base: self.selectedRGB, vividness: self.vibrancy)
-                        if rgb != previous || now - lastSent >= 2 {
-                            try await self.transport.solid(rgb)
-                            previous = rgb
-                            lastSent = ProcessInfo.processInfo.systemUptime
-                        }
-                        try await Task.sleep(nanoseconds: 120_000_000)
+                        previous = nil
+                        lastSent = 0
+                        lastBrightness = nil
+                        self.currentMode = selected.rawValue
+                        self.status = "USB reconnected. Effect resumed."
                     } catch is CancellationError {
+                        await self.transport.disconnect()
+                        self.connected = false
                         break
                     } catch {
-                        guard let usbError = error as? GlowError, usbError.isUSBError else {
-                            self.status = "Effect stopped: \(error.localizedDescription)"
-                            break
-                        }
+                        self.status = "Effect stopped: \(error.localizedDescription)"
                         self.connected = false
-                        if Task.isCancelled { break }
-                        self.currentMode = "Reconnecting"
-                        do {
-                            try await self.reconnectUSB(expected: expected, frameCount: nil, maxAttempts: nil)
-                            try Task.checkCancellation()
-                            previous = nil
-                            lastSent = 0
-                            lastBrightness = nil
-                            self.currentMode = selected.rawValue
-                            self.status = "USB reconnected. Effect resumed."
-                        } catch is CancellationError {
-                            await self.transport.disconnect()
-                            self.connected = false
-                            break
-                        } catch {
-                            self.status = "Effect stopped: \(error.localizedDescription)"
-                            self.connected = false
-                            break
-                        }
+                        break
                     }
                 }
-                self.effectRunning = false
-                self.reconnecting = false
-                self.currentMode = "Idle"
             }
+            self.effectRunning = false
+            self.reconnecting = false
+            self.currentMode = "Idle"
         }
     }
 
     func stopEffect() {
         run {
             await self.stopAndWait()
-            self.currentMode = "Idle"
-            self.status = self.connected ? "Effect paused. The last colour remains on the strip." : "Effect stopped. Reconnect the USB light to continue."
+            self.currentMode = "Paused"
+            self.holdLastShown()
+            self.status = self.connected ? "Effect paused. The last colour remains on the strip." : "Effect paused. Waiting for the USB light."
         }
     }
 
     func turnOff() {
-        run {
-            await self.stopAndWait()
-            try await self.withUSBRecovery {
-                try await self.transport.solid(.black)
-            }
-            self.currentMode = "Off"
-            self.status = "Black sent to the entire strip."
-        }
+        show(.solid(.black, brightness: brightness), name: "Off", status: "Black sent to the entire strip.")
     }
     func testLayout() {
         run {
@@ -350,13 +502,12 @@ final class GlowModel: ObservableObject {
             let left = Array(repeating: red, count: self.layout.left)
             let top = Array(repeating: green, count: self.layout.top)
             let right = Array(repeating: blue, count: self.layout.right)
-            try await self.withUSBRecovery(frameCount: self.layout.count) {
-                try await self.transport.brightness(self.brightness)
-                try await Task.sleep(nanoseconds: 30_000_000)
-                try await self.transport.frame(self.layout.startsRight ? right + top + left : left + top + right)
-            }
+            let colors = self.layout.startsRight ? right + top + left : left + top + right
+            let mode = LightMode.frame(colors, brightness: self.brightness)
+            self.desired = mode
+            self.lastShown = mode
             self.currentMode = "Layout test"
-            self.status = "Check: left red, top green, right blue."
+            self.hold(mode, sentStatus: "Check: left red, top green, right blue.")
         }
     }
     func startSync() {
@@ -369,90 +520,116 @@ final class GlowModel: ObservableObject {
                 self.status = "Allow GlowNative in Privacy & Security → Screen & System Audio Recording, then quit and reopen."
                 return
             }
-            let sampler = try await ScreenSampler.mainDisplay()
-            let layout = self.layout
-            let expected = self.deviceInfo
-            self.currentMode = "Screen sync"
-            self.syncing = true
-            self.status = "Syncing the main display. USB recovery enabled."
-            self.syncTask = Task {
-                var previous: [RGB]? = nil
-                var lastSent = 0.0
-                var lastBrightness: Double?
+            self.desired = .screenSync
+            self.runScreenSync()
+        }
+    }
+    private func runScreenSync() {
+        let layout = self.layout
+        let expected = self.deviceInfo
+        guard self.confirmed, self.layoutFits else {
+            self.status = GlowError.setup.localizedDescription
+            return
+        }
+        self.currentMode = "Screen sync"
+        self.syncing = true
+        self.status = "Syncing the main display. USB recovery enabled."
+        self.syncTask = Task {
+            var sampler: ScreenSampler?
+            var previous: [RGB]? = nil
+            var lastSent = 0.0
+            var lastBrightness: Double?
 
-                while !Task.isCancelled {
+            while !Task.isCancelled {
+                do {
+                    if lastBrightness != self.brightness {
+                        try await self.transport.brightness(self.brightness)
+                        lastBrightness = self.brightness
+                        try await Task.sleep(nanoseconds: 30_000_000)
+                    }
+
+                    // The display can change or vanish around sleep, so the
+                    // sampler is rebuilt after any capture failure.
+                    let current: ScreenSampler
+                    if let sampler, sampler.displayID == CGMainDisplayID() { current = sampler }
+                    else { current = try await withTimeout(seconds: 5) { try await ScreenSampler.mainDisplay() } }
+                    let sampled = try await withTimeout(seconds: 5) { try await current.colors(layout: layout) }
+                    if sampler == nil { self.status = "Syncing the main display. USB recovery enabled." }
+                    sampler = current
+                    let target = sampled.map { $0.vivid(self.vibrancy) }
+                    try Task.checkCancellation()
+                    let weight = 1 - self.smoothing
+                    let next = previous.map { zip($0, target).map { $0.0.blend(toward: $0.1, weight: weight) } } ?? target
+                    let now = ProcessInfo.processInfo.systemUptime
+                    // Send a periodic full frame even if colours have not
+                    // changed, so a dead USB connection is detected promptly.
+                    if next != previous || now - lastSent >= 2 {
+                        try await self.transport.frame(next)
+                        self.lastShown = .frame(next, brightness: self.brightness)
+                        previous = next
+                        lastSent = ProcessInfo.processInfo.systemUptime
+                    }
+                    try await Task.sleep(nanoseconds: UInt64(1_000_000_000 / self.framesPerSecond))
+                } catch is CancellationError {
+                    break
+                } catch {
+                    if Task.isCancelled { break }
+                    guard let usbError = error as? GlowError, usbError.isUSBError else {
+                        if !CGPreflightScreenCaptureAccess() || ScreenSampler.isPermissionError(error) {
+                            self.status = "Screen sync stopped: \(error.localizedDescription)"
+                            break
+                        }
+                        // Normal while the display sleeps or the Mac is locked.
+                        NSLog("[GlowNative USB] Screen capture unavailable: \(error.localizedDescription)")
+                        self.status = "Waiting for the display…"
+                        sampler = nil
+                        do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { break }
+                        continue
+                    }
+                    self.connected = false
+                    if Task.isCancelled { break }
+
+                    // The capture configuration and validated layout stay
+                    // intact; never use an old partial frame after reconnect.
+                    self.currentMode = "Reconnecting"
+                    NSLog("[GlowNative USB] Screen sync interrupted: \(error.localizedDescription)")
                     do {
-                        if lastBrightness != self.brightness {
-                            try await self.transport.brightness(self.brightness)
-                            lastBrightness = self.brightness
-                            try await Task.sleep(nanoseconds: 30_000_000)
-                        }
-
-                        let sampled = try await sampler.colors(layout: layout)
-                        let target = sampled.map { $0.vivid(self.vibrancy) }
+                        try await self.reconnectUSB(expected: expected, frameCount: layout.count)
                         try Task.checkCancellation()
-                        let weight = 1 - self.smoothing
-                        let next = previous.map { zip($0, target).map { $0.0.blend(toward: $0.1, weight: weight) } } ?? target
-                        let now = ProcessInfo.processInfo.systemUptime
-                        // Send a periodic full frame even if colours have not
-                        // changed, so a dead USB connection is detected promptly.
-                        if next != previous || now - lastSent >= 2 {
-                            try await self.transport.frame(next)
-                            previous = next
-                            lastSent = ProcessInfo.processInfo.systemUptime
-                        }
-                        try await Task.sleep(nanoseconds: UInt64(1_000_000_000 / self.framesPerSecond))
+                        previous = nil
+                        lastSent = 0
+                        lastBrightness = nil
+                        self.currentMode = "Screen sync"
+                        self.status = "USB reconnected. Screen sync resumed."
                     } catch is CancellationError {
+                        await self.transport.disconnect()
+                        self.connected = false
                         break
                     } catch {
-                        guard let usbError = error as? GlowError, usbError.isUSBError else {
-                            self.status = "Screen sync stopped: \(error.localizedDescription)"
-                            break
-                        }
+                        self.status = "Screen sync stopped: \(error.localizedDescription)"
                         self.connected = false
-                        if Task.isCancelled { break }
-
-                        // The capture configuration and validated layout stay
-                        // intact; never use an old partial frame after reconnect.
-                        self.currentMode = "Reconnecting"
-                        NSLog("[GlowNative USB] Screen sync interrupted: \(error.localizedDescription)")
-                        do {
-                            try await self.reconnectUSB(expected: expected, frameCount: layout.count, maxAttempts: nil)
-                            try Task.checkCancellation()
-                            previous = nil
-                            lastSent = 0
-                            lastBrightness = nil
-                            self.currentMode = "Screen sync"
-                            self.status = "USB reconnected. Screen sync resumed."
-                        } catch is CancellationError {
-                            await self.transport.disconnect()
-                            self.connected = false
-                            break
-                        } catch {
-                            self.status = "Screen sync stopped: \(error.localizedDescription)"
-                            self.connected = false
-                            break
-                        }
+                        break
                     }
                 }
-                self.reconnecting = false
-                self.syncing = false
-                self.currentMode = "Idle"
             }
+            self.reconnecting = false
+            self.syncing = false
+            self.currentMode = "Idle"
         }
     }
     func stopSync() {
         run {
             await self.stopAndWait()
-            self.currentMode = "Idle"
-            self.status = self.connected ? "Screen sync paused. The last colours remain on the strip." : "Screen sync paused. Reconnect the USB light to continue."
+            self.currentMode = "Paused"
+            self.holdLastShown()
+            self.status = self.connected ? "Screen sync paused. The last colours remain on the strip." : "Screen sync paused. Waiting for the USB light."
         }
     }
 }
 
 @MainActor
 struct GlowView: View {
-    @StateObject private var model = GlowModel()
+    @ObservedObject var model: GlowModel
     private var ready: Bool { model.connected && !model.busy }
     private var canSync: Bool { ready && model.layoutFits && model.confirmed }
     @State private var advanced = false
@@ -593,7 +770,7 @@ struct GlowView: View {
                             Button(model.connected ? "Reconnect" : "Connect USB light") { model.connect() }
                                 .buttonStyle(.borderedProminent)
                                 .disabled(model.reconnecting)
-                            Button("Disconnect") { model.disconnect() }.disabled(!model.connected && !model.syncing && !model.effectRunning)
+                            Button("Disconnect") { model.disconnect() }.disabled(!model.connected && !model.syncing && !model.effectRunning && !model.reconnecting)
                             Spacer()
                             Button("Turn off") { model.turnOff() }.disabled(!ready)
                         }
@@ -688,7 +865,7 @@ struct GlowView: View {
                             .buttonStyle(.borderedProminent)
                             .disabled(model.syncing ? model.busy : !canSync)
                         }
-                        Text("Main display only. Screen sync automatically retries a verified USB connection. Pause sync to stop reconnecting. Brightness and vibrancy update live during screen sync.").font(.caption).foregroundStyle(.secondary)
+                        Text("Main display only. Screen sync automatically retries a verified USB connection. Click Disconnect to stop reconnecting. Brightness and vibrancy update live during screen sync.").font(.caption).foregroundStyle(.secondary)
                     }.padding(5)
                 } label: { Label("Screen sync", systemImage: "display") }
 
@@ -714,8 +891,10 @@ struct GlowView: View {
 
 @main
 struct GlowNativeApp: App {
+    // Owned by the app so closing the window doesn't create a second controller.
+    @StateObject private var model = GlowModel()
     var body: some Scene {
-        WindowGroup("GlowNative") { GlowView() }
+        WindowGroup("GlowNative") { GlowView(model: model) }
             .defaultSize(width: 650, height: 820)
     }
 }
